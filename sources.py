@@ -1,5 +1,9 @@
 """One Geofabrik cache for Linux builds. Python 3.11+, osmium-tool."""
 import argparse
+import socket
+import ssl
+from urllib.error import URLError, HTTPError
+from http.client import IncompleteRead
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
@@ -65,10 +69,12 @@ def fingerprint(path):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
-def inspect(path):
+def inspect(path, expected=None):
     before = fingerprint(path)
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "md5").hexdigest()
+    if expected and digest != expected:
+        raise IntegrityError("md5", "MD5 файла не совпадает с опубликованной суммой")
     info = subprocess.check_output(["osmium", "fileinfo", "-j", str(path)], text=True)
     stamp = json.loads(info)["header"]["option"]["osmosis_replication_timestamp"]
     datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
@@ -81,12 +87,12 @@ def remote(url):
     with urlopen(Request(url + ".md5", headers={"Cache-Control": "no-cache"}), timeout=30) as resp:
         line = resp.read(512).decode().strip()
     if not re.fullmatch(r"[a-fA-F0-9]{32}(?:\s+\S+)?", line):
-        raise ValueError("Некорректная контрольная сумма Geofabrik")
+        raise IntegrityError("checksum", "Некорректная контрольная сумма Geofabrik")
     return line[:32].lower()
 
 
 def download(url, path):
-    with urlopen(url, timeout=300) as resp, path.open("xb") as out:
+    with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=300) as resp, path.open("xb") as out:
         shutil.copyfileobj(resp, out, 1024 * 1024)
         out.flush()
         os.fsync(out.fileno())
@@ -101,6 +107,64 @@ def locked(root, name):
     with (root / "locks" / name).open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+DELAYS = (300, 900, 1800)
+sleep = time.sleep
+
+
+class IntegrityError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def transient(exc):
+    if isinstance(exc, IntegrityError):
+        return exc.code
+    if isinstance(exc, HTTPError):
+        return "http" if exc.code in (408, 429, 500, 502, 503, 504) else None
+    if isinstance(exc, URLError):
+        if isinstance(exc.reason, ssl.SSLError):
+            return None
+        return "network"
+    if isinstance(exc, (TimeoutError, ConnectionError, IncompleteRead, socket.gaierror)):
+        return "network"
+    if isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+        return "network"
+    return None
+
+
+def refresh(root, url, target, old, log, state):
+    for attempt in range(1, len(DELAYS)+2):
+        state.update(attempt=attempt, attempts=len(DELAYS)+1)
+        atomic(log, state)
+        try:
+            expected = remote(url)
+            if old.get("md5") == expected:
+                return old, "reused"
+            atomic(log, dict(state, action="downloading"))
+            with tempfile.TemporaryDirectory(dir=root / "tmp") as tmp:
+                stage = Path(tmp) / "source.osm.pbf"
+                download(url, stage)
+                after = remote(url)
+                if expected != after:
+                    raise IntegrityError("changed", "Geofabrik сменил MD5 во время загрузки")
+                info = inspect(stage, expected)
+                if old and info["timestamp"] < old["timestamp"]:
+                    raise ValueError("Сервер предлагает более старый снимок")
+                stage.replace(target)
+                return dict(info, url=url), "updated" if old else "downloaded"
+        except Exception as exc:
+            code = transient(exc)
+            state["reason"] = code or "failed"
+            if not code or attempt > len(DELAYS):
+                raise
+            delay = DELAYS[attempt-1]
+            atomic(log, dict(state, action="retry", error=str(exc), retry_at=time.time()+delay))
+            print(f"Geofabrik {key(url)}: {exc}. Попытка {attempt+1}/{len(DELAYS)+1} "
+                  f"через {delay//60} мин", file=sys.stderr, flush=True)
+            sleep(delay)
 
 
 def ensure(root, url, pin=None, seed=None, import_only=False):
@@ -132,21 +196,8 @@ def ensure(root, url, pin=None, seed=None, import_only=False):
                     raise FileNotFoundError(seed)
                 action = "local"
             else:
-                expected = remote(url)
-                action = "reused"
-                if old.get("md5") != expected:
-                    atomic(log, dict(state, action="downloading"))
-                    with tempfile.TemporaryDirectory(dir=root / "tmp") as tmp:
-                        stage = Path(tmp) / "source.osm.pbf"
-                        download(url, stage)
-                        info = inspect(stage)
-                        if info["md5"] != expected:
-                            raise ValueError("MD5 не совпадает. Повторите после обновления Geofabrik")
-                        if old and info["timestamp"] < old["timestamp"]:
-                            raise ValueError("Сервер предлагает более старый снимок")
-                        stage.replace(target)
-                        action = "updated" if old else "downloaded"
-                        old = dict(info, url=url)
+                old, action = refresh(root, url, target, old, log, state)
+                state.pop("reason", None)
                 old["checked"] = time.time()
             atomic(record, old)
             if pin:
@@ -165,13 +216,16 @@ def status(root):
         with (root / "locks" / path.stem).open("r") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                if event["action"] in ("checking", "downloading"):
+                if event["action"] in ("checking", "downloading", "retry"):
                     event["action"] = "interrupted"
             except BlockingIOError:
                 pass
         checked = datetime.fromtimestamp(row["checked"], timezone.utc).isoformat(timespec="minutes") if row.get("checked") else "—"
         print(path.stem, row.get("timestamp", "—"), f"{row.get('size', 0)/2**30:.2f} GiB",
-              "проверка", checked, event["action"], event.get("error", ""))
+              "проверка", checked, event["action"], event.get("error", ""),
+              f'{event["attempt"]}/{event["attempts"]}' if event.get("attempt") else "",
+              datetime.fromtimestamp(event["retry_at"]).isoformat(timespec="seconds")
+              if event["action"] == "retry" else "")
 
 
 def main():
@@ -206,5 +260,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, IncompleteRead, subprocess.SubprocessError) as error:
         sys.exit(f"Geofabrik: {error}. Свежесть не подтверждена, сборка остановлена.")
